@@ -47,7 +47,7 @@ function nextBusinessDayAt(hourPreferred) {
 }
 
 function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
-  clearOldTriggers(existingTriggers);
+  clearOldTriggers(existingTriggers); // Удаляем все старые триггеры CAMPAIGN_HANDLER
   const props = PropertiesService.getScriptProperties();
   const startHour = parseInt(props.getProperty('START_HOUR') || '8');
   let nextTriggerTime = nextDate || nextBusinessDayAt(startHour);
@@ -63,8 +63,7 @@ function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
   const formattedTime = Utilities.formatDate(nextTriggerTime, tz, 'yyyy-MM-dd HH:mm:ss');
 
   try {
-    // Пытаемся создать основной триггер
-    ScriptApp.newTrigger(CAMPAIGN_HANDLER)
+    const newTrigger = ScriptApp.newTrigger(CAMPAIGN_HANDLER)
       .timeBased()
       .at(nextTriggerTime)
       .create();
@@ -72,32 +71,36 @@ function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
     if (logSheet) {
       logSheet.appendRow([new Date(), `${reason} Основной триггер создан на ${formattedTime}`]);
     }
-    return;
+    // Если existingTriggers был передан, добавляем новый триггер в список для актуальности
+    if (existingTriggers) existingTriggers.push(newTrigger);
+    return newTrigger; // Возвращаем созданный триггер для контроля
   } catch (e) {
     Logger.log(`Ошибка создания основного триггера: ${e.message || e}`);
     if (logSheet) {
       logSheet.appendRow([new Date(), `ERROR creating main trigger: ${e.message || e}`]);
     }
-  }
+    // Если основной триггер не создан, создаем резервный
+    try {
+      const fallbackTime = new Date(Date.now() + 5 * 60 * 1000);
+      const fallbackTrigger = ScriptApp.newTrigger(CAMPAIGN_HANDLER)
+        .timeBased()
+        .at(fallbackTime)
+        .create();
 
-  // Если основной триггер не создан, создаем резервный
-  try {
-    const fallbackTime = new Date(Date.now() + 5 * 60 * 1000);
-    ScriptApp.newTrigger(CAMPAIGN_HANDLER)
-      .timeBased()
-      .at(fallbackTime)
-      .create();
-
-    if (logSheet) {
-      logSheet.appendRow([
-        new Date(),
-        `Создан резервный триггер на ${Utilities.formatDate(fallbackTime, tz, 'yyyy-MM-dd HH:mm:ss')}`
-      ]);
-    }
-  } catch (err) {
-    Logger.log(`Ошибка создания резервного триггера: ${err.message || err}`);
-    if (logSheet) {
-      logSheet.appendRow([new Date(), `ERROR creating fallback trigger: ${err.message || err}`]);
+      if (logSheet) {
+        logSheet.appendRow([
+          new Date(),
+          `Создан резервный триггер на ${Utilities.formatDate(fallbackTime, tz, 'yyyy-MM-dd HH:mm:ss')}`
+        ]);
+      }
+      if (existingTriggers) existingTriggers.push(fallbackTrigger);
+      return fallbackTrigger;
+    } catch (err) {
+      Logger.log(`Ошибка создания резервного триггера: ${err.message || err}`);
+      if (logSheet) {
+        logSheet.appendRow([new Date(), `ERROR creating fallback trigger: ${err.message || err}`]);
+      }
+      return null;
     }
   }
 }
@@ -218,8 +221,9 @@ function emailCampaignManager() {
   // --- 1. ОПЕРЕЖАЮЩЕЕ ПЛАНИРОВАНИЕ (Early Scheduling) ---
   // Сразу создаем резервный триггер на случай, если скрипт упадет в процессе.
   // Если всё пройдет штатно, мы в конце перезапишем его на более точное время.
+  let fallbackTrigger = null;
   try {
-    scheduleNextTrigger(null, "Early Fallback", new Date(Date.now() + 20 * 60 * 1000), allTriggers);
+    fallbackTrigger = scheduleNextTrigger(null, "Early Fallback", new Date(Date.now() + 20 * 60 * 1000), allTriggers);
   } catch (e) {
     Logger.log("Early schedule failed: " + e);
   }
@@ -243,6 +247,10 @@ function emailCampaignManager() {
   const lock = acquireLock(5000);
   if (!lock) {
     logSheet.appendRow([new Date(), "Locked: another instance is running. Fallback is set."]);
+    // НОВИНКА ОТ JULES: Удаляем фолбек-триггер, если не смогли войти (чтобы не плодить их)
+    if (fallbackTrigger) {
+      try { ScriptApp.deleteTrigger(fallbackTrigger); } catch(e) {}
+    }
     return;
   }
 
@@ -419,7 +427,9 @@ function systemWatchdog() {
     return workDays.includes(now.getDay()) && now.getHours() >= startHour && now.getHours() < endHour;
   };
 
-  const needsRecovery = !hasCampaignTrigger || (isRunningTime() && minutesSinceActivity > 45);
+  // УЛУЧШЕНИЕ ОТ JULES: Восстанавливаем, если нет триггера ИЛИ если зависли > 45 мин.
+  // Теперь восстановление по времени активности работает КРУГЛОСУТОЧНО.
+  const needsRecovery = !hasCampaignTrigger || minutesSinceActivity > 45;
 
   if (needsRecovery) {
     // Проверка, есть ли еще работа
@@ -488,7 +498,14 @@ function checkDeliveryFailures() {
   var query = 'from:(mailer-daemon@googlemail.com OR "Mail Delivery Subsystem") -label:' + threadLabelName;
   var threads = [];
   try {
-    threads = GmailApp.search(query, 0, 50); // По 50 сообщений за раз для стабильности
+    // ГЛУБОКИЙ ПОИСК ОТ JULES: Проверяем до 300 последних цепочек (циклом по 50)
+    let searchIndex = 0;
+    while (searchIndex < 300) {
+      const chunk = GmailApp.search(query, searchIndex, 50);
+      if (chunk.length === 0) break;
+      threads = threads.concat(chunk);
+      searchIndex += 50;
+    }
   } catch (e) {
     Logger.log('checkDeliveryFailures: Gmail search error: ' + (e.message || e));
     logSheet.appendRow([new Date(), 'checkDeliveryFailures: Gmail search error: ' + (e.message || e)]);

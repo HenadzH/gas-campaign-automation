@@ -147,9 +147,8 @@ function getManualUnsubscribedEmails() {
       const subject = lastMsg.getSubject().toLowerCase();
       const body = lastMsg.getPlainBody().toLowerCase();
       
-      // Самое важное: отрезаем цитирование, чтобы не найти "отписку" в футере предыдущего письма
-      // Отрезаем всё после "> " или "-- " (стандартные маркеры цитат)
-      const bodyClean = body.split('\n>')[0].split('\n--')[0].split('wrote:')[0].trim();
+      // Очищаем текст от цитирования и подписей (улучшено: поддержка RU интерфейса)
+    let bodyClean = body.split('\n>')[0].split('\n--')[0].split('wrote:')[0].split('написал(а):')[0].trim();
       
       const keywords = ["unsubscribe", "отписаться", "отписка"];
       const hasKeywordInBody = keywords.some(k => bodyClean.indexOf(k) !== -1);
