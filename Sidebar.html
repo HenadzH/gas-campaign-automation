@@ -1,0 +1,265 @@
+<!-- Sidebar.html -->
+<div style="font-family: Arial, sans-serif; padding: 12px; max-width:360px;">
+  <div id="logoWrap" style="text-align:center; margin-bottom:12px;">
+    <img id="sidebarLogo" src="https://mindrayanimal.by/wp-content/uploads/2025/05/Rebus-logo-6.png" alt="Logo"
+      style="max-width:160px; height:auto;" onerror="handleImgError(event)">
+  </div>
+
+  <div style="text-align:center; margin-bottom:10px;">
+    <button id="startBtn" onclick="runCampaign()" style="padding:8px 12px; margin:4px;">▶️ Запустить</button>
+    <button id="stopBtn" onclick="stopCampaign()" style="padding:8px 12px; margin:4px;">⏹️ Остановить</button>
+    <span id="spinner" style="display:none;" class="spin" aria-hidden="true"></span>
+  </div>
+
+
+
+  <hr style="margin:12px 0; border:none; border-top:1px solid #eee;">
+
+  <div style="font-size:13px; color:#333; margin-bottom:8px;">✉️ Тестовая отправка</div>
+  <div style="display:flex; gap:8px; margin-bottom:8px;">
+    <input id="testPromptId" placeholder="PromptID" style="flex:1; padding:8px; font-size:13px;">
+  </div>
+  <div style="display:flex; gap:8px; margin-bottom:8px;">
+    <input id="testEmail" placeholder="test@example.com" style="flex:1; padding:8px; font-size:13px;">
+  </div>
+  <div style="text-align:center; margin-bottom:12px;">
+    <button id="testSendBtn" onclick="sendTest()" style="padding:8px 12px;">✉️ Отправить тест</button>
+  </div>
+
+  <div id="statusArea"
+    style="font-size:13px; color:#444; text-align:left; background:#fafafa; padding:10px; border-radius:6px; min-height:56px;">
+    <div id="statusLine">Статус: готов</div>
+    <div id="dailyCount" style="color:#666; font-size:12px; margin-top:6px;"></div>
+    <div id="nextRun" style="color:#666; font-size:12px; margin-top:6px;"></div>
+  </div>
+
+  <hr style="margin:12px 0; border:none; border-top:1px solid #eee;">
+
+  <div style="font-size:13px; color:#333; margin-bottom:8px;">📅 Расписание работы</div>
+  <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px; font-size:12px;">
+    <span>С:</span>
+    <select id="startHour" style="padding:4px;"></select>
+    <span>До:</span>
+    <select id="endHour" style="padding:4px;"></select>
+  </div>
+  <div id="daysWrapper"
+    style="display:grid; grid-template-columns: repeat(4, 1fr); gap:4px; margin-bottom:12px; font-size:11px;">
+    <label><input type="checkbox" value="1" checked> Пн</label>
+    <label><input type="checkbox" value="2" checked> Вт</label>
+    <label><input type="checkbox" value="3" checked> Ср</label>
+    <label><input type="checkbox" value="4" checked> Чт</label>
+    <label><input type="checkbox" value="5" checked> Пт</label>
+    <label><input type="checkbox" value="6"> Сб</label>
+    <label><input type="checkbox" value="0"> Вс</label>
+  </div>
+  <div style="text-align:center; margin-bottom:12px;">
+    <button id="saveSettingsBtn" onclick="saveSettings()" style="padding:6px 10px; font-size:12px;">💾 Сохранить
+      расписание</button>
+  </div>
+
+
+  <div style="margin-top:12px; font-size:12px; color:#666; text-align:center;">
+    <a href="#" onclick="google.script.host.close()">Закрыть</a>
+  </div>
+
+  <style>
+    .disabled {
+      opacity: 0.6;
+      pointer-events: none;
+    }
+
+    #spinner {
+      display: inline-block;
+      width: 16px;
+      height: 16px;
+      vertical-align: middle;
+      margin-left: 8px;
+    }
+
+    @keyframes spin {
+      from {
+        transform: rotate(0deg);
+      }
+
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .spin {
+      animation: spin 1s linear infinite;
+      border: 2px solid #ccc;
+      border-top-color: #4da6ff;
+      border-radius: 50%;
+      width: 16px;
+      height: 16px;
+      display: inline-block;
+    }
+  </style>
+
+  <script>
+    function handleImgError(e) {
+      const wrap = document.getElementById('logoWrap');
+      wrap.innerHTML = '<div style="display:inline-block;padding:10px;border-radius:6px;background:#f0f4f8;">' +
+        '<svg width="140" height="44" xmlns="http://www.w3.org/2000/svg">' +
+        '<rect width="140" height="44" rx="6" fill="#cce6ff"/>' +
+        '<text x="70" y="28" font-family="Arial" font-size="14" fill="#003366" text-anchor="middle">Mindray</text>' +
+        '</svg></div>';
+    }
+
+    function setStatus(text, isError) {
+      const s = document.getElementById('statusLine');
+      s.textContent = 'Статус: ' + text;
+      s.style.color = isError ? '#b00020' : '#222';
+    }
+
+    function setDailyCount(text) {
+      document.getElementById('dailyCount').textContent = text || '';
+    }
+
+    function setNextRun(text) {
+      document.getElementById('nextRun').textContent = text || '';
+    }
+
+    function setBusy(isBusy) {
+      const btns = ['startBtn', 'stopBtn', 'testSendBtn', 'saveSettingsBtn'];
+      btns.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.classList.toggle('disabled', isBusy);
+        el.disabled = isBusy;
+      });
+      document.getElementById('spinner').style.display = isBusy ? 'inline-block' : 'none';
+      if (isBusy) setStatus('Выполняется...', false);
+      else setStatus('Готов', false);
+    }
+
+    function runCampaign() {
+      setBusy(true);
+      setStatus('Запуск кампании...', false);
+      google.script.run
+        .withSuccessHandler(function (res) {
+          setBusy(false);
+          setStatus('Кампания запущена или поставлена в очередь', false);
+          if (res && res.dailyCount !== undefined) setDailyCount('Сегодня отправлено: ' + res.dailyCount);
+          if (res && res.nextRunISO) {
+            const d = new Date(res.nextRunISO);
+            setNextRun('Следующий запуск: ' + d.toLocaleString());
+          }
+        })
+        .withFailureHandler(function (err) {
+          setBusy(false);
+          setStatus('Ошибка запуска: ' + (err && err.message ? err.message : String(err)), true);
+        })
+        .emailCampaignManager();
+    }
+
+    function stopCampaign() {
+      setBusy(true);
+      setStatus('Остановка кампании...', false);
+      google.script.run
+        .withSuccessHandler(function () {
+          setBusy(false);
+          setStatus('Кампания остановлена', false);
+          setNextRun('');
+        })
+        .withFailureHandler(function (err) {
+          setBusy(false);
+          setStatus('Ошибка остановки: ' + (err && err.message ? err.message : String(err)), true);
+        })
+        .stopCampaign();
+    }
+
+
+
+    function sendTest() {
+      const promptId = document.getElementById('testPromptId').value.trim();
+      const email = document.getElementById('testEmail').value.trim();
+      if (!promptId) { setStatus('Введите PromptID', true); return; }
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setStatus('Введите корректный email', true); return; }
+
+      setBusy(true);
+      setStatus('Отправка теста...', false);
+      google.script.run
+        .withSuccessHandler(function (msg) {
+          setBusy(false);
+          setStatus(msg || 'Тест отправлен', false);
+        })
+        .withFailureHandler(function (err) {
+          setBusy(false);
+          setStatus('Ошибка теста: ' + (err && err.message ? err.message : String(err)), true);
+        })
+        .sendTestEmailFromSidebar(promptId, email);
+    }
+
+    function saveSettings() {
+      const startHour = parseInt(document.getElementById('startHour').value);
+      const endHour = parseInt(document.getElementById('endHour').value);
+      const checkboxes = document.querySelectorAll('#daysWrapper input[type="checkbox"]');
+      const workDays = [];
+      checkboxes.forEach(cb => {
+        if (cb.checked) workDays.push(parseInt(cb.value));
+      });
+
+      if (workDays.length === 0) {
+        setStatus('Выберите хотя бы один рабочий день', true);
+        return;
+      }
+
+      setBusy(true);
+      setStatus('Сохранение настроек...', false);
+      google.script.run
+        .withSuccessHandler(function (res) {
+          setBusy(false);
+          if (res && res.ok) {
+            setStatus('Настройки сохранены', false);
+          } else {
+            setStatus('Ошибка: ' + (res ? res.error : 'неизвестно'), true);
+          }
+        })
+        .withFailureHandler(function (err) {
+          setBusy(false);
+          setStatus('Ошибка связи: ' + err.message, true);
+        })
+        .saveScheduleSettings({ startHour, endHour, workDays });
+    }
+
+    function init() {
+      // Заполняем селекторы часов
+      const startSel = document.getElementById('startHour');
+      const endSel = document.getElementById('endHour');
+      for (let i = 0; i < 24; i++) {
+        const h = (i < 10 ? '0' : '') + i + ':00';
+        startSel.options.add(new Option(h, i));
+        endSel.options.add(new Option(h, i));
+      }
+
+      // Загружаем текущие статусы
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.dailyCount !== undefined) setDailyCount('Сегодня отправлено: ' + res.dailyCount);
+          if (res && res.nextRunISO) {
+            const d = new Date(res.nextRunISO);
+            setNextRun('Следующий запуск: ' + d.toLocaleString());
+          }
+        })
+        .withFailureHandler(function () { /* silent */ })
+        .getCampaignStatus();
+
+      // Загружаем настройки
+      google.script.run
+        .withSuccessHandler(function (settings) {
+          if (!settings) return;
+          document.getElementById('startHour').value = settings.startHour;
+          document.getElementById('endHour').value = settings.endHour;
+          const checkboxes = document.querySelectorAll('#daysWrapper input[type="checkbox"]');
+          checkboxes.forEach(cb => {
+            cb.checked = settings.workDays.includes(parseInt(cb.value));
+          });
+        })
+        .getScheduleSettings();
+    }
+
+    document.addEventListener('DOMContentLoaded', init);
+  </script>
+</div>
