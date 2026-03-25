@@ -62,17 +62,24 @@ function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
   const tz = Session.getScriptTimeZone();
   const formattedTime = Utilities.formatDate(nextTriggerTime, tz, 'yyyy-MM-dd HH:mm:ss');
 
+  let createdTriggers = [];
+
   try {
     // Пытаемся создать основной триггер
-    ScriptApp.newTrigger(CAMPAIGN_HANDLER)
+    const mainTrigger = ScriptApp.newTrigger(CAMPAIGN_HANDLER)
       .timeBased()
       .at(nextTriggerTime)
       .create();
 
+    createdTriggers.push(mainTrigger);
+    if (existingTriggers) {
+      existingTriggers.push(mainTrigger);
+    }
+
     if (logSheet) {
       logSheet.appendRow([new Date(), `${reason} Основной триггер создан на ${formattedTime}`]);
     }
-    return;
+    return createdTriggers;
   } catch (e) {
     Logger.log(`Ошибка создания основного триггера: ${e.message || e}`);
     if (logSheet) {
@@ -83,10 +90,15 @@ function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
   // Если основной триггер не создан, создаем резервный
   try {
     const fallbackTime = new Date(Date.now() + 5 * 60 * 1000);
-    ScriptApp.newTrigger(CAMPAIGN_HANDLER)
+    const fallbackTrigger = ScriptApp.newTrigger(CAMPAIGN_HANDLER)
       .timeBased()
       .at(fallbackTime)
       .create();
+
+    createdTriggers.push(fallbackTrigger);
+    if (existingTriggers) {
+      existingTriggers.push(fallbackTrigger);
+    }
 
     if (logSheet) {
       logSheet.appendRow([
@@ -94,12 +106,14 @@ function scheduleNextTrigger(logSheet, reason, nextDate, existingTriggers) {
         `Создан резервный триггер на ${Utilities.formatDate(fallbackTime, tz, 'yyyy-MM-dd HH:mm:ss')}`
       ]);
     }
+    return createdTriggers;
   } catch (err) {
     Logger.log(`Ошибка создания резервного триггера: ${err.message || err}`);
     if (logSheet) {
       logSheet.appendRow([new Date(), `ERROR creating fallback trigger: ${err.message || err}`]);
     }
   }
+  return createdTriggers;
 }
 
 
@@ -218,8 +232,9 @@ function emailCampaignManager() {
   // --- 1. ОПЕРЕЖАЮЩЕЕ ПЛАНИРОВАНИЕ (Early Scheduling) ---
   // Сразу создаем резервный триггер на случай, если скрипт упадет в процессе.
   // Если всё пройдет штатно, мы в конце перезапишем его на более точное время.
+  let earlyTriggers = [];
   try {
-    scheduleNextTrigger(null, "Early Fallback", new Date(Date.now() + 20 * 60 * 1000), allTriggers);
+    earlyTriggers = scheduleNextTrigger(null, "Early Fallback", new Date(Date.now() + 20 * 60 * 1000), allTriggers) || [];
   } catch (e) {
     Logger.log("Early schedule failed: " + e);
   }
@@ -242,7 +257,13 @@ function emailCampaignManager() {
 
   const lock = acquireLock(5000);
   if (!lock) {
-    logSheet.appendRow([new Date(), "Locked: another instance is running. Fallback is set."]);
+    logSheet.appendRow([new Date(), "Locked: another instance is running. Fallback is cleaned up."]);
+    // Удаляем earlyFallback триггеры, так как другая инстанция жива и она сама запланирует следующий запуск
+    earlyTriggers.forEach(t => {
+      try {
+        ScriptApp.deleteTrigger(t);
+      } catch (err) { }
+    });
     return;
   }
 
@@ -361,6 +382,14 @@ function emailCampaignManager() {
         Logger.log("Failed to schedule emergency trigger: " + err);
       }
     }
+
+    // Очищаем старые логи, чтобы таблица не разрасталась бесконечно
+    try {
+      trimLogSheet();
+    } catch (e) {
+      Logger.log("Error trimming log sheet: " + e);
+    }
+
     if (lock) lock.releaseLock();
   }
 }
@@ -419,7 +448,11 @@ function systemWatchdog() {
     return workDays.includes(now.getDay()) && now.getHours() >= startHour && now.getHours() < endHour;
   };
 
-  const needsRecovery = !hasCampaignTrigger || (isRunningTime() && minutesSinceActivity > 45);
+  // Исправление "Blind spot": если скрипт завис в конце рабочего дня,
+  // isRunningTime() может стать false к моменту проверки watchdog,
+  // и зависший триггер останется висеть до следующего утра.
+  // Если прошло больше 45 минут, триггер завис независимо от того, рабочее ли сейчас время.
+  const needsRecovery = !hasCampaignTrigger || minutesSinceActivity > 45;
 
   if (needsRecovery) {
     // Проверка, есть ли еще работа
@@ -448,6 +481,31 @@ function getCampaignStatus() {
   const dailyCount = getTodaySentCount();
   // В этой версии мы не храним nextRunISO в ScriptProperties, поэтому возвращаем null
   return { dailyCount: dailyCount, nextRunISO: null };
+}
+
+/**
+ * Очищает старые записи в листе Log, оставляя только последние 1000 строк.
+ * Это предотвращает разрастание таблицы при долгой работе скрипта.
+ */
+function trimLogSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName("Log");
+  if (!logSheet) return;
+
+  const maxRows = 1000;
+  const numRows = logSheet.getLastRow();
+
+  // Если строк больше, чем maxRows + буфер (например, 200), удаляем лишние сверху (кроме заголовка, если есть)
+  if (numRows > maxRows + 200) {
+    const rowsToDelete = numRows - maxRows;
+    // Оставляем первую строку, если это заголовок
+    // Проверим, есть ли заголовок
+    const firstRowVal = logSheet.getRange(1, 1).getValue();
+    const startRow = (String(firstRowVal).toLowerCase().indexOf('time') !== -1) ? 2 : 1;
+
+    logSheet.deleteRows(startRow, rowsToDelete);
+    logSheet.appendRow([new Date(), `System: trimmed ${rowsToDelete} old log entries.`]);
+  }
 }
 /**
  * Остановка кампании (удаление триггеров).
@@ -487,15 +545,25 @@ function checkDeliveryFailures() {
   // ОПТИМИЗИРОВАННЫЙ ПОИСК: Игнорируем уже обработанные ( -label:Processed-Bounce )
   var query = 'from:(mailer-daemon@googlemail.com OR "Mail Delivery Subsystem") -label:' + threadLabelName;
   var threads = [];
+  var allFoundThreads = [];
+  var searchIndex = 0;
+
+  // Цикл для обработки большого объема баунсов (до 300 за раз)
   try {
-    threads = GmailApp.search(query, 0, 50); // По 50 сообщений за раз для стабильности
+    do {
+      threads = GmailApp.search(query, searchIndex, 50);
+      if (threads.length > 0) {
+        allFoundThreads = allFoundThreads.concat(threads);
+        searchIndex += 50;
+      }
+    } while (threads.length === 50 && searchIndex < 300);
   } catch (e) {
     Logger.log('checkDeliveryFailures: Gmail search error: ' + (e.message || e));
     logSheet.appendRow([new Date(), 'checkDeliveryFailures: Gmail search error: ' + (e.message || e)]);
-    return;
+    // Продолжаем работу с тем, что успели найти
   }
 
-  Logger.log("Найдено НОВЫХ писем об ошибках: " + threads.length);
+  Logger.log("Найдено НОВЫХ писем об ошибках: " + allFoundThreads.length);
 
   var permanentEmails = [];
   
@@ -504,7 +572,7 @@ function checkDeliveryFailures() {
   var emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
 
   // 1. Собираем баунсы из системных сообщений
-  threads.forEach(function (thread) {
+  allFoundThreads.forEach(function (thread) {
     try {
       var messages = thread.getMessages();
       var threadHasBounce = false;
